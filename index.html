@@ -293,7 +293,7 @@ function beats(a,t){
 function shuffle(a){for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;}
 
 /* ================== Цаг ================== */
-const LIMIT=30, TURN_MS=30000, ARRANGE_MS=120000, READY_MS=20000, LOAD_MS=3000, NEXT_MS=8000;
+const LIMIT=30, TURN_MS=30000, ARRANGE_MS=120000, READY_MS=30000, LOAD_MS=3000, NEXT_MS=8000;
 let clockOffset=0;
 const now=()=>Date.now()+clockOffset;
 
@@ -440,9 +440,7 @@ function finish(s,win){
 /* Хугацаа дуусахад */
 function timeoutAct(s){
   switch(s.phase){
-    case 'ready':
-      if(presentHumans(s).every(id=>s.ready.includes(id))){ s.phase='loading'; s.deadline=now()+LOAD_MS; return s; }
-      s.phase='cancelled'; s.deadline=0; return s;
+    case 'ready': return dropUnready(s);
     case 'loading': return doDeal(s);
     case 'arrange': return startPlay(s);
     case 'playing': {
@@ -454,6 +452,22 @@ function timeoutAct(s){
   }
   return null;
 }
+/* Бэлэн дараагүй хүмүүсийг хасаад, хангалттай хүн үлдвэл тоглолтыг эхлүүлнэ */
+function dropUnready(s,only){
+  // only өгвөл зөвхөн тэр хүнийг (Татгалзсан), үгүй бол цагтаа бэлэн дараагүй бүх хүнийг хасна
+  const gone=only?[only]:presentHumans(s).filter(id=>!s.ready.includes(id));
+  const drop=[...new Set([...gone,...(s.left||[])])].filter(id=>s.seats.some(x=>x&&x.id===id));
+  if(drop.length){
+    s.seats=s.seats.map(x=>x&&drop.includes(x.id)?null:x);
+    s.dropped=[...new Set([...(s.dropped||[]),...drop])];
+    s.left=(s.left||[]).filter(id=>!drop.includes(id));
+  }
+  const humans=humanIds(s).length, total=s.seats.filter(Boolean).length;
+  const ok=s.mode==='ranked'?humans>=2:(humans>=1&&total>=2);
+  if(ok&&humanIds(s).every(id=>s.ready.includes(id))){ s.phase='loading'; s.deadline=now()+LOAD_MS; }
+  else if(!ok){ s.phase='cancelled'; s.deadline=0; }
+  return s;
+}
 function doReady(s,id){
   if(s.phase!=='ready'||s.ready.includes(id)) return null;
   s.ready=[...s.ready,id];
@@ -464,7 +478,7 @@ function doLeave(s,id){
   if(s.phase==='lobby'){ const i=s.seats.findIndex(x=>x&&x.id===id); if(i>=0) s.seats[i]=null; return s; }
   if(hasLeft(s,id)) return null;
   s.left=[...(s.left||[]),id];
-  if(s.phase==='ready'){ s.phase='cancelled'; s.deadline=0; }
+  if(s.phase==='ready'){ s.left=s.left.filter(x=>x!==id); return dropUnready(s,id); }
   pushLog(s,{t:'left',id});
   if(!presentHumans(s).length && s.phase!=='over'){ s.phase='abandoned'; s.deadline=0; return s; }
   if(['arrange','playing','ended','decide','exchange','dtrump','play'].includes(s.phase)){
@@ -978,9 +992,17 @@ async function startSearch(mode,game){
   screen='search'; render();
   search.unsub=onSnapshot(qref,snap=>{
     const d=snap.data();
-    if(d&&d.gameId&&search){ const gid=d.gameId; stopSearch(true); deleteDoc(qref).catch(()=>{}); beep(880,.15); openGame(gid); }
+    if(d&&d.gameId&&search){ const gid=d.gameId; stopSearch(true); deleteDoc(qref).catch(()=>{}); notifyFound(); openGame(gid); }
   });
-  search.timer=setInterval(searchTick,3000); setTimeout(searchTick,800);
+  search.timer=setInterval(searchTick,2500); setTimeout(searchTick,600);
+}
+let titleTimer=null;
+function notifyFound(){
+  beep(880,.15); setTimeout(()=>beep(1175,.2),180);
+  try{ navigator.vibrate&&navigator.vibrate([250,120,250,120,400]); }catch(e){}
+  const base='Монгол 13 — хөзрийн тоглоом'; let k=0, n=0;
+  clearInterval(titleTimer);
+  titleTimer=setInterval(()=>{ document.title=(k++%2)?base:'🔔 Тоглогч олдлоо!'; if(++n>40||document.visibilityState==='visible'&&n>6){ clearInterval(titleTimer); document.title=base; } },800);
 }
 function stopSearch(keep){
   if(!search) return;
@@ -992,23 +1014,26 @@ async function searchTick(){
   if(!search||search.busy) return; search.busy=true;
   try{
     const t=now();
-    if(t-search.lastPing>10000){ search.lastPing=t; await updateDoc(search.qref,{ping:t}); }
+    if(t-search.lastPing>8000){ search.lastPing=t; await updateDoc(search.qref,{ping:t}); }
     const snap=await getDocs(query(collection(fdb,'queue'),where('mode','==',search.mode)));
     if(!search) return;
-    const list=snap.docs.map(d=>d.data()).filter(d=>!d.gameId&&t-(d.ping||0)<30000&&(d.game||'m13')===search.game);
+    const list=snap.docs.map(d=>d.data()).filter(d=>!d.gameId&&t-(d.ping||0)<25000&&(d.game||'m13')===search.game);
     search.count=list.length;
-    const meQ=list.find(d=>d.uid===myId); if(!meQ) return;
+    if(!list.some(d=>d.uid===myId)) return;
     list.sort((a,b)=>a.ts-b.ts||(a.uid<b.uid?-1:1));
-    if(list[0].uid!==myId) return;               // хамгийн удаан хүлээсэн нь тааруулагч
-    let others=list.filter(d=>d.uid!==myId);
-    if(search.mode==='ranked'){ const win=3+Math.floor((t-meQ.ts)/15000)*3; others=others.filter(d=>Math.abs(d.p-meQ.p)<=win); }
-    others.sort((a,b)=>Math.abs(a.p-meQ.p)-Math.abs(b.p-meQ.p)||a.ts-b.ts);
+    const N=SEATS_FOR(search.game);
     // Блоклосон / блоклогдсон хүмүүсийг нэг ширээнд суулгахгүй
     const clash=(x,y)=>(x.bl||[]).includes(y.uid)||(y.bl||[]).includes(x.uid);
-    const pick=[];
-    const need=SEATS_FOR(search.game)-1;
-    for(const d of others){ if(pick.length>=need) break; if(clash(meQ,d)||pick.some(q=>clash(q,d))) continue; pick.push(d); }
-    if(pick.length===need||(pick.length>=1&&t-meQ.ts>=60000)) await createMatch([meQ,...pick]);
+    // Хамгийн удаан хүлээсэн хүнээс эхлэн бүлэг бүрдүүлнэ. Цолоор хэнийг ч хасахгүй:
+    // хүлээгчид суудлаас олон үед л цолоор ойролцоо хүмүүсийг түрүүлж сонгоно.
+    const anchor=list[0];
+    const rest=list.slice(1).sort((a,b)=>(search.mode==='ranked'?Math.abs(a.p-anchor.p)-Math.abs(b.p-anchor.p):0)||a.ts-b.ts);
+    const group=[anchor];
+    for(const d of rest){ if(group.length>=N) break; if(group.some(q=>clash(q,d))) continue; group.push(d); }
+    // Бүлгийн аль ч гишүүн тоглолтыг үүсгэж болно (нэг хүн апп-аасаа гарсан ч бусад нь гацахгүй)
+    if(!group.some(d=>d.uid===myId)) return;
+    const waited=t-anchor.ts;
+    if(group.length===N||(group.length>=2&&waited>=45000)) await createMatch(group);
   }catch(e){ if(String(e&&e.message)!=='taken') console.error(e); }
   finally{ if(search) search.busy=false; }
 }
@@ -1074,7 +1099,7 @@ function openGame(id){
 }
 function closeGame(){ leaveVoice(); stopChat(); if(unsubGame){ try{unsubGame();}catch(e){} unsubGame=null; } gameRef=null; gameId=null; state=null; lastActV=-1; }
 function goHome(){
-  if(state&&gameId&&profile&&profile.activeGame===gameId&&['cancelled','abandoned','over'].includes(state.phase)) updateDoc(doc(fdb,'users',myId),{activeGame:null}).catch(()=>{});
+  if(state&&gameId&&profile&&profile.activeGame===gameId&&(['cancelled','abandoned','over'].includes(state.phase)||(state.dropped||[]).includes(myId))) updateDoc(doc(fdb,'users',myId),{activeGame:null}).catch(()=>{});
   closeGame(); stopSearch(); if(location.hash) history.replaceState(null,'',location.pathname); screen=myId&&myId!=='me'?'home':(CONFIG_OK?'auth':'config'); render(); }
 async function leaveGame(){
   const s=state;
@@ -1645,7 +1670,7 @@ function renderMGame(){
       <div class="row center">${act}</div></div>`;
   }else html+=`<div class="panel note center">Та энэ тоглолтыг харж байна.</div>`;
   html+=`<div class="panel"><b>Явц</b><div class="log">${[...(s.log||[])].reverse().map(e=>`<div>${mLogText(e)}</div>`).join('')}</div><div style="margin-top:8px">${RULES_M}</div></div>`;
-  html+=['ready','loading','cancelled','abandoned'].includes(s.phase)?phaseOverlay():mOverlay();
+  html+=(['ready','loading','cancelled','abandoned'].includes(s.phase)||(me<0&&(s.dropped||[]).includes(myId)))?phaseOverlay():mOverlay();
   $('#main').innerHTML=html;
   updateTimers();
   bindGame(); bindMGame();
@@ -1926,8 +1951,9 @@ function renderSearch(){
     <div class="spinner"></div>
     <h2 style="margin:6px 0">${GAMES[s.game].icon} ${GAMES[s.game].name} · ${s.mode==='ranked'?'🏅 Цолтой':'🎲 Энгийн'}</h2><div class="note">Тоглогч хайж байна…</div>
     <div class="big" id="searchTime">0:00</div>
-    <p class="note">Дараалалд <b id="qCount">${s.count}</b> хүн байна. ${SEATS_FOR(s.game)} хүн бүрдмэгц тоглолт эхэлнэ.<br>${s.mode==='ranked'?`1 минутаас удвал байгаа 2–${SEATS_FOR(s.game)-1} хүнээрээ эхэлнэ.`+' Цолтой горимд робот оролцохгүй.':'1 минутаас удвал байгаа хүмүүсээрээ, сул суудалд робот нэмж эхэлнэ.'}</p>
-    ${s.mode==='ranked'?`<p class="note">Таны цолтой ойролцоо хүмүүсийг хайж байна: ${rankChip(profile.rankPoints)}</p>`:''}
+    <p class="note">Дараалалд <b id="qCount">${s.count}</b> хүн байна. ${SEATS_FOR(s.game)} хүн бүрдмэгц тоглолт эхэлнэ.<br>${s.mode==='ranked'?`45 секундээс удвал байгаа 2–${SEATS_FOR(s.game)-1} хүнээрээ эхэлнэ. Цолтой горимд робот оролцохгүй.`:'45 секундээс удвал байгаа хүмүүсээрээ, сул суудалд робот нэмж эхэлнэ.'}</p>
+    ${s.mode==='ranked'?`<p class="note">Хүлээж буй хүмүүсээс цолоор ойролцоог нь түрүүлж сонгоно: ${rankChip(profile.rankPoints)}</p>`:''}
+    <p class="note">💡 Хүлээж байхдаа апп-аасаа гарахгүй байгаарай. Тоглогч олдоход утас чичирнэ.</p>
     <div class="row center">${casualBots?`<button class="ghost" id="botsNow">Роботуудтай шууд эхлэх</button>`:''}<button class="danger" id="cancelS">Цуцлах</button></div></div>`;
   updateTimers();
   $('#cancelS').onclick=()=>{ stopSearch(); goHome(); };
@@ -2057,10 +2083,16 @@ function playersList(s,showReady){
 }
 function phaseOverlay(){
   const s=state, me=mySeat();
+  if(me<0&&(s.dropped||[]).includes(myId)&&screen==='game'){
+    return `<div class="overlay"><div class="panel center"><h2>⏰ Цаг дууссан</h2>
+      <p class="note">Та ${READY_MS/1000} секундийн дотор "Бэлэн" дараагүй тул энэ тоглолтоос хасагдлаа. Бусад нь тоглолтоо үргэлжлүүлж байна.</p>
+      <div class="row center"><button id="againSearch">Дахин хайх</button><button class="ghost" id="toHome">Нүүр хуудас</button></div></div></div>`;
+  }
   if(s.phase==='ready'){
     const iReady=s.ready.includes(myId);
     return `<div class="overlay"><div class="panel center"><h2>🎮 Тоглогчид олдлоо!</h2><p class="note">${GAMES[s.game||'m13'].icon} ${GAMES[s.game||'m13'].name} · ${MODE_MN[s.mode]} горим · Бүгд <b>${tsec(s.deadline)}</b> секундэд бэлэн болох ёстой</p>
       ${tbar(s.deadline,READY_MS)}${playersList(s,true)}
+      <p class="note" style="margin-top:8px">Цагтаа "Бэлэн" дараагүй хүнийг хасаад, үлдсэн хүмүүсээрээ эхэлнэ.</p>
       <div class="row center" style="margin-top:12px">${me>=0?`<button id="readyBtn" ${iReady?'disabled':''}>${iReady?'✓ Бэлэн — хүлээж байна':'Бэлэн'}</button>`:''}<button class="ghost" id="declineBtn">Татгалзах</button></div></div></div>`;
   }
   if(s.phase==='loading'){
@@ -2069,7 +2101,7 @@ function phaseOverlay(){
   }
   if(s.phase==='cancelled'||s.phase==='abandoned'){
     return `<div class="overlay"><div class="panel center"><h2>${s.phase==='cancelled'?'Тоглолт цуцлагдлаа':'Тоглолт дууслаа'}</h2>
-      <p class="note">${s.phase==='cancelled'?'Бүх тоглогч бэлэн болоогүй тул тоглолт эхэлсэнгүй.':'Бүх тоглогч гарсан байна.'}</p>
+      <p class="note">${s.phase==='cancelled'?'Хангалттай тоглогч бэлэн болоогүй тул тоглолт эхэлсэнгүй.':'Бүх тоглогч гарсан байна.'}</p>
       <div class="row center">${s.mode!=='friends'&&screen==='game'?`<button id="againSearch">Дахин хайх</button>`:''}<button class="ghost" id="toHome">Нүүр хуудас</button></div></div></div>`;
   }
   if((s.phase==='ended'||s.phase==='over')&&s.results){
